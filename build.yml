@@ -1,0 +1,232 @@
+name: Build mod
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.2.0"
+      - name: Create project files
+        run: |
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2G
+          org.gradle.parallel=true
+
+          minecraft_version=1.21.11
+          yarn_mappings=1.21.11+build.3
+          loader_version=0.18.1
+          loom_version=1.14-SNAPSHOT
+          fabric_version=0.140.0+1.21.11
+
+          mod_version=1.1.0
+          maven_group=dev.kryzhovnik
+          archives_base_name=kryzhovnik-hud
+          EOF
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  maven { name = 'Fabric'; url = 'https://maven.fabricmc.net/' }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'fabric-loom' version "${loom_version}"
+              id 'maven-publish'
+          }
+
+          version = project.mod_version
+          group = project.maven_group
+
+          base {
+              archivesName = project.archives_base_name
+          }
+
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
+              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+          }
+
+          processResources {
+              inputs.property "version", project.version
+              filesMatching("fabric.mod.json") {
+                  expand "version": project.version
+              }
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+              it.options.release = 21
+          }
+
+          java {
+              withSourcesJar()
+              sourceCompatibility = JavaVersion.VERSION_21
+              targetCompatibility = JavaVersion.VERSION_21
+          }
+          EOF
+          mkdir -p src/main/resources
+          cat > src/main/resources/fabric.mod.json <<'EOF'
+          {
+            "schemaVersion": 1,
+            "id": "kryzhovnikhud",
+            "version": "${version}",
+            "name": "Kryzhovnik HUD",
+            "description": "Простой HUD: FPS, координаты и направление. Включается клавишей B.",
+            "authors": ["kryzhovnik"],
+            "license": "MIT",
+            "environment": "client",
+            "entrypoints": {
+              "client": ["dev.kryzhovnik.hud.HudMod"]
+            },
+            "depends": {
+              "fabricloader": ">=0.18.1",
+              "minecraft": "~1.21.11",
+              "java": ">=21",
+              "fabric-api": "*"
+            }
+          }
+          EOF
+          mkdir -p src/main/resources/assets/kryzhovnikhud/lang
+          cat > src/main/resources/assets/kryzhovnikhud/lang/en_us.json <<'EOF'
+          {
+            "key.category.kryzhovnikhud.main": "Kryzhovnik HUD",
+            "key.kryzhovnikhud.toggle": "Show / hide HUD"
+          }
+          EOF
+          mkdir -p src/main/resources/assets/kryzhovnikhud/lang
+          cat > src/main/resources/assets/kryzhovnikhud/lang/ru_ru.json <<'EOF'
+          {
+            "key.category.kryzhovnikhud.main": "Kryzhovnik HUD",
+            "key.kryzhovnikhud.toggle": "Показать / скрыть HUD"
+          }
+          EOF
+          mkdir -p src/main/java/dev/kryzhovnik/hud
+          cat > src/main/java/dev/kryzhovnik/hud/HudMod.java <<'EOF'
+          package dev.kryzhovnik.hud;
+
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+          import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
+          import net.fabricmc.fabric.api.client.rendering.v1.hud.VanillaHudElements;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.network.PlayerListEntry;
+          import net.minecraft.client.option.KeyBinding;
+          import net.minecraft.client.util.InputUtil;
+          import net.minecraft.entity.EquipmentSlot;
+          import net.minecraft.item.ItemStack;
+          import net.minecraft.util.Identifier;
+          import org.lwjgl.glfw.GLFW;
+
+          import java.util.ArrayList;
+          import java.util.List;
+
+          /** Простой HUD: FPS, ping, координаты, направление, время и прочность. Клавиша B включает и выключает. */
+          public class HudMod implements ClientModInitializer {
+              public static final String MOD_ID = "kryzhovnikhud";
+
+              private static boolean visible = false;
+              private static KeyBinding toggleKey;
+
+              @Override
+              public void onInitializeClient() {
+                  KeyBinding.Category category = KeyBinding.Category.create(Identifier.of(MOD_ID, "main"));
+                  toggleKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                          "key." + MOD_ID + ".toggle",
+                          InputUtil.Type.KEYSYM,
+                          GLFW.GLFW_KEY_B,
+                          category));
+
+                  ClientTickEvents.END_CLIENT_TICK.register(client -> {
+                      while (toggleKey.wasPressed()) {
+                          visible = !visible;
+                      }
+                  });
+
+                  HudElementRegistry.attachElementAfter(
+                          VanillaHudElements.MISC_OVERLAYS,
+                          Identifier.of(MOD_ID, "info"),
+                          (context, tickCounter) -> render(context));
+              }
+
+              private static String ping(MinecraftClient mc) {
+                  if (mc.getNetworkHandler() == null) {
+                      return "-";
+                  }
+                  PlayerListEntry entry = mc.getNetworkHandler().getPlayerListEntry(mc.player.getUuid());
+                  return entry == null ? "-" : entry.getLatency() + " ms";
+              }
+
+              private static String gameTime(MinecraftClient mc) {
+                  if (mc.world == null) {
+                      return "-";
+                  }
+                  long t = mc.world.getTimeOfDay() % 24000L;
+                  long hours = (t / 1000L + 6L) % 24L;
+                  long minutes = (t % 1000L) * 60L / 1000L;
+                  return String.format("%02d:%02d", hours, minutes);
+              }
+
+              private static String armor(MinecraftClient mc) {
+                  int left = 0, max = 0;
+                  EquipmentSlot[] slots = {EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET};
+                  for (EquipmentSlot slot : slots) {
+                      ItemStack s = mc.player.getEquippedStack(slot);
+                      if (!s.isEmpty() && s.isDamageable()) {
+                          left += s.getMaxDamage() - s.getDamage();
+                          max += s.getMaxDamage();
+                      }
+                  }
+                  return max == 0 ? null : (left * 100 / max) + "%";
+              }
+
+              private static void render(DrawContext ctx) {
+                  MinecraftClient mc = MinecraftClient.getInstance();
+                  if (!visible || mc.player == null || mc.options.hudHidden) {
+                      return;
+                  }
+
+                  List<String> lines = new ArrayList<>();
+                  lines.add("FPS: " + mc.getCurrentFps());
+                  lines.add("Ping: " + ping(mc));
+                  lines.add(String.format("XYZ: %.1f / %.1f / %.1f", mc.player.getX(), mc.player.getY(), mc.player.getZ()));
+                  lines.add("Facing: " + mc.player.getHorizontalFacing().asString());
+                  lines.add("Time: " + gameTime(mc));
+
+                  ItemStack hand = mc.player.getMainHandStack();
+                  if (!hand.isEmpty() && hand.isDamageable()) {
+                      lines.add("Item: " + (hand.getMaxDamage() - hand.getDamage()) + " / " + hand.getMaxDamage());
+                  }
+                  String armor = armor(mc);
+                  if (armor != null) {
+                      lines.add("Armor: " + armor);
+                  }
+
+                  int x = 6, y = 6, pad = 4, lineH = 11, width = 0;
+                  for (String s : lines) {
+                      width = Math.max(width, mc.textRenderer.getWidth(s));
+                  }
+                  ctx.fill(x - pad, y - pad, x + width + pad, y + lines.size() * lineH + pad - 2, 0x90000000);
+                  for (int i = 0; i < lines.size(); i++) {
+                      ctx.drawTextWithShadow(mc.textRenderer, lines.get(i), x, y + i * lineH, 0xFFFFFFFF);
+                  }
+              }
+          }
+          EOF
+      - name: Build
+        run: gradle build --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kryzhovnik-hud
+          path: build/libs/*.jar
